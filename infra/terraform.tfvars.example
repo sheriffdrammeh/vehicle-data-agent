@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (gitignored) and fill in your own values.
+#   cp terraform.tfvars.example terraform.tfvars
+
+# Required: the Google account that may impersonate the data agent's service account.
+user_email = "you@example.com"
+
+# Optional: uncomment to override the defaults.
+# project_id = "vehicle-data-agent"
+# location   = "EU"

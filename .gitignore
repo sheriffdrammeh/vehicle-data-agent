@@ -11,3 +11,13 @@ __pycache__/
 .env.*
 !.env.example
 *.json.key
+
+# Terraform: local state and personal variables stay out of git
+infra/.terraform/
+infra/*.tfstate
+infra/*.tfstate.*
+# Saved plans can contain the same sensitive values as state
+infra/*.tfplan
+infra/crash.log
+infra/*.tfvars
+!infra/*.tfvars.example

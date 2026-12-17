@@ -26,6 +26,8 @@ All grants use `*_iam_member`, which is additive. No `*_iam_binding` or `*_iam_p
 | `roles/bigquery.jobUser` | data-agent-reader | the project | A query runs as a job, and jobs are created at project level. This is the narrowest scope the role supports. On its own it reads no data. |
 | `roles/iam.serviceAccountTokenCreator` | your user (`user_email`) | data-agent-reader only | Lets you impersonate this one service account locally without a key. It gives you nothing on other service accounts. |
 
+The tests that check these grants by running as the agent are in [docs/agent-permissions.md](../docs/agent-permissions.md). They include each command and its result.
+
 ## Usage
 
 Prerequisites: Terraform 1.9 or later, and Application Default Credentials for your own user:
@@ -50,13 +52,14 @@ Review the plan and run `terraform apply` yourself. State (`terraform.tfstate`),
 ```sh
 SA=$(terraform output -raw service_account_email)
 
-# One-off command:
-bq --impersonate_service_account="$SA" ls vehicles
+# One command (bq has no impersonation flag, so set it in the environment):
+CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="$SA" bq query --use_legacy_sql=false --maximum_bytes_billed=100000000 '...'
 
 # Python client libraries (ADC):
 gcloud auth application-default login --impersonate-service-account="$SA"
 ```
 
 Notes:
+- The bq command prints the warning "This command is using service account impersonation". That warning confirms it ran as the agent. If you don't see it, the command ran as your own user.
 - New IAM grants can take a few minutes to take effect.
 - With impersonated ADC, Terraform also runs as the service account, which lacks the rights to manage this setup. Run `gcloud auth application-default login` again without the flag before the next `terraform plan`.

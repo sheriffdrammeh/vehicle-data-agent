@@ -230,6 +230,81 @@ def section_top_values(df: pd.DataFrame) -> str:
     return "\n\n".join(parts)
 
 
+def _count_row(label: str, mask: pd.Series, n: int) -> list[object]:
+    c = int(mask.sum())
+    return [label, fmt_num(c), fmt_pct(c, n)]
+
+
+def section_cutoff_candidates(df: pd.DataFrame, posting_year: pd.Series) -> str:
+    """Counts at candidate cleaning thresholds, so cutoffs rest on committed evidence."""
+    n = len(df)
+    price, odo, year = df["price"], df["odometer"], df["year"]
+    headers, align = ["Candidate", "Rows", "% of rows"], "lrr"
+
+    price_rows = [
+        _count_row("`price` = 0", price == 0, n),
+        _count_row("`price` 1–99", price.between(1, 99), n),
+        _count_row("`price` 100–499", price.between(100, 499), n),
+        _count_row("`price` 500–999", price.between(500, 999), n),
+    ] + [
+        _count_row(f"`price` > {t:,}", price > t, n)
+        for t in (100_000, 200_000, 300_000, 1_000_000)
+    ]
+
+    is_new = df["condition"] == "new"  # null condition compares False
+    odo_rows = [
+        _count_row("`odometer` = 0, `condition` = new", (odo == 0) & is_new, n),
+        _count_row("`odometer` = 0, `condition` not new (other or null)", (odo == 0) & ~is_new, n),
+    ] + [
+        _count_row(f"`odometer` > {t:,}", odo > t, n)
+        for t in (300_000, 500_000, 1_000_000)
+    ]
+
+    year_rows = [
+        _count_row("`year` = 1900", year == 1900, n),
+        _count_row("`year` 1901–1919", year.between(1901, 1919), n),
+        _count_row("`year` 1920–1949", year.between(1920, 1949), n),
+        _count_row("`year` = posting year (local) + 1", year == posting_year + 1, n),
+        _count_row("`year` > posting year (local) + 1", year > posting_year + 1, n),
+    ]
+
+    raw_type = df["type"].astype("string")
+    lowered = raw_type.str.lower()
+    type_rows = []
+    for key, sub in raw_type.groupby(lowered, dropna=False, sort=False):
+        spellings = sorted(sub.dropna().unique())
+        type_rows.append(("_(null)_" if pd.isna(key) else key, spellings, len(sub)))
+    type_rows.sort(key=lambda r: (-r[2], r[0]))
+    merged = sum(1 for _, s, _ in type_rows if len(s) > 1)
+    type_summary = (
+        f"{fmt_num(int(raw_type.nunique()))} distinct raw values become "
+        f"{fmt_num(int(lowered.nunique()))} after lowercasing; "
+        f"{merged} lowercased value(s) merge more than one raw spelling."
+    )
+
+    return "\n\n".join([
+        "## Cutoff candidates",
+        "Counts at candidate cleaning thresholds; % is of all parsed rows. "
+        "Ranges are inclusive and disjoint; `>` thresholds are cumulative "
+        "(each includes the rows of the higher ones).",
+        "### `price`\n\n" + md_table(headers, price_rows, align),
+        "### `odometer`\n\n" + md_table(headers, odo_rows, align),
+        "### `year`\n\n" + md_table(headers, year_rows, align)
+        + "\n\nPosting year is the local year from the `posting_date` string. "
+        "A model year of posting year + 1 is normal in the car market "
+        "(next year's models go on sale the year before), so it is reported "
+        "separately from later years. Rows with `year` or `posting_date` "
+        "missing are counted in neither of those two rows.",
+        "### `type` after lowercasing\n\n" + type_summary + "\n\n"
+        + md_table(
+            ["Lowercased value", "Raw spellings", "Rows", "% of rows"],
+            [[k, ", ".join(f"`{x}`" for x in s) or "—", fmt_num(c), fmt_pct(c, n)]
+             for k, s, c in type_rows],
+            "llrr",
+        ),
+    ])
+
+
 # ---------------------------------------------------------------------- main
 
 def build_report(path: Path) -> tuple[str, dict[str, str]]:
@@ -257,6 +332,7 @@ def build_report(path: Path) -> tuple[str, dict[str, str]]:
         section_numeric(df, posting_year),
         section_posting_date(raw_dates, posting_ts),
         section_top_values(df),
+        section_cutoff_candidates(df, posting_year),
     ]
     report = "\n\n".join(sections) + "\n"
 

@@ -201,3 +201,63 @@ Aggregates only: this report contains no individual rows and no free text. `mode
 | va | 10,732 | 2.51 % |
 | il | 10,387 | 2.43 % |
 | _(other 36 values)_ | 156,162 | 36.58 % |
+
+## Cutoff candidates
+
+Counts at candidate cleaning thresholds; % is of all parsed rows. Ranges are inclusive and disjoint; `>` thresholds are cumulative (each includes the rows of the higher ones).
+
+### `price`
+
+| Candidate | Rows | % of rows |
+| :--- | ---: | ---: |
+| `price` = 0 | 32,895 | 7.71 % |
+| `price` 1–99 | 3,327 | 0.78 % |
+| `price` 100–499 | 5,872 | 1.38 % |
+| `price` 500–999 | 4,221 | 0.99 % |
+| `price` > 100,000 | 655 | 0.15 % |
+| `price` > 200,000 | 124 | 0.03 % |
+| `price` > 300,000 | 77 | 0.02 % |
+| `price` > 1,000,000 | 53 | 0.01 % |
+
+### `odometer`
+
+| Candidate | Rows | % of rows |
+| :--- | ---: | ---: |
+| `odometer` = 0, `condition` = new | 8 | 0.00 % |
+| `odometer` = 0, `condition` not new (other or null) | 1,957 | 0.46 % |
+| `odometer` > 300,000 | 3,032 | 0.71 % |
+| `odometer` > 500,000 | 1,386 | 0.32 % |
+| `odometer` > 1,000,000 | 576 | 0.13 % |
+
+### `year`
+
+| Candidate | Rows | % of rows |
+| :--- | ---: | ---: |
+| `year` = 1900 | 12 | 0.00 % |
+| `year` 1901–1919 | 26 | 0.01 % |
+| `year` 1920–1949 | 1,175 | 0.28 % |
+| `year` = posting year (local) + 1 | 133 | 0.03 % |
+| `year` > posting year (local) + 1 | 0 | 0.00 % |
+
+Posting year is the local year from the `posting_date` string. A model year of posting year + 1 is normal in the car market (next year's models go on sale the year before), so it is reported separately from later years. Rows with `year` or `posting_date` missing are counted in neither of those two rows.
+
+### `type` after lowercasing
+
+13 distinct raw values become 13 after lowercasing; 0 lowercased value(s) merge more than one raw spelling.
+
+| Lowercased value | Raw spellings | Rows | % of rows |
+| :--- | :--- | ---: | ---: |
+| _(null)_ | — | 92,858 | 21.75 % |
+| sedan | `sedan` | 87,056 | 20.39 % |
+| suv | `SUV` | 77,284 | 18.10 % |
+| pickup | `pickup` | 43,510 | 10.19 % |
+| truck | `truck` | 35,279 | 8.26 % |
+| other | `other` | 22,110 | 5.18 % |
+| coupe | `coupe` | 19,204 | 4.50 % |
+| hatchback | `hatchback` | 16,598 | 3.89 % |
+| wagon | `wagon` | 10,751 | 2.52 % |
+| van | `van` | 8,548 | 2.00 % |
+| convertible | `convertible` | 7,731 | 1.81 % |
+| mini-van | `mini-van` | 4,825 | 1.13 % |
+| offroad | `offroad` | 609 | 0.14 % |
+| bus | `bus` | 517 | 0.12 % |

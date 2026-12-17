@@ -1,0 +1,13 @@
+# Raw and processed data are never committed (size, licence attribution in README instead)
+data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.json.key

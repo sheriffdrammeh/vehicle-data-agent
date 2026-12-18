@@ -1,0 +1,3 @@
+# eval/split.toml stores the SHA-256 of the raw bytes of eval/questions.toml.
+# Keep LF line endings on every platform so the hash matches after checkout.
+eval/*.toml text eol=lf

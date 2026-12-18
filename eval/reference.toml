@@ -1,0 +1,437 @@
+# Reference SQL for the answerable questions in questions.toml, in the same order.
+# Reviewed by hand. Run by vehicle_data_agent.reference, which writes expected.json.
+# "Bil" means any listing, whatever its body type, unless the question names one.
+# One row is one listing; the same car may be listed more than once.
+
+[q01]
+notes = [
+    "Kalifornien is the state, 'ca'.",
+    "Counts every Toyota listing, whatever its price, condition or title status.",
+    "Listings without a manufacturer are not counted, even if the model text mentions Toyota.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'toyota'
+  AND state = 'ca'
+'''
+
+[q02]
+notes = [
+    "Elbil means fuel = 'electric'. Hybrids are a separate fuel value and are not counted.",
+    "Listings with fuel NULL or 'other' are not counted, even if the model is electric.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE fuel = 'electric'
+'''
+
+[q03]
+notes = [
+    "Begagnad means every condition except 'new', including NULL, as the question says.",
+    "IS DISTINCT FROM keeps the NULLs; condition != 'new' would silently drop them.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE condition IS DISTINCT FROM 'new'
+'''
+
+[q04]
+notes = [
+    "Nyskick means condition = 'like new', as the question says. Condition 'new' is not counted.",
+    "Listings without a condition are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE condition = 'like new'
+'''
+
+[q05]
+notes = [
+    "Automatlåda means transmission = 'automatic'.",
+    "Listings with transmission NULL or 'other' are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE transmission = 'automatic'
+'''
+
+[q06]
+notes = [
+    "Manuell växellåda means transmission = 'manual'.",
+    "Listings with transmission NULL or 'other' are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE transmission = 'manual'
+'''
+
+[q07]
+notes = [
+    "Hybridbil means fuel = 'hybrid'. The data does not separate plug-in hybrids from other hybrids.",
+    "Listings with fuel NULL or 'other' are not counted, even if the model is a hybrid.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE fuel = 'hybrid'
+'''
+
+[q08]
+top_n = 1
+notes = [
+    "Ranks states by number of listings, not by share of the state's listings.",
+    "Årsmodell is model_year. Listings without a model year are not counted.",
+    "'dc' (District of Columbia) is ranked like a state, as the column stores it.",
+    "LIMIT is top_n + 1: the second row is only for the tie check.",
+]
+sql = '''
+SELECT state, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'bmw'
+  AND model_year = 2020
+GROUP BY state
+ORDER BY listings DESC, state
+LIMIT 2
+'''
+
+[q09]
+notes = [
+    "Giltigt pris means price_usd is not NULL. Cleaning set prices below 1,000 and above 200,000 USD to NULL.",
+    "Exact median with PERCENTILE_CONT, not APPROX_QUANTILES. With an even number of prices it is the mean of the two middle ones.",
+    "PERCENTILE_CONT is a window function here and repeats the median on every row; LIMIT 1 keeps one.",
+    "Covers all Ford listings, any condition. Rounded to 2 decimals. Asking price in USD, not sale price.",
+]
+sql = '''
+SELECT ROUND(PERCENTILE_CONT(price_usd, 0.5) OVER (), 2) AS median_price_usd
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'ford'
+  AND price_usd IS NOT NULL
+LIMIT 1
+'''
+
+[q10]
+notes = [
+    "Miltal is the odometer reading in miles, as stored. It is not converted to kilometres or Swedish mil.",
+    "Giltigt miltal means odometer_miles is not NULL. Cleaning set readings above 500,000 to NULL, and 0 unless the condition is 'new'.",
+    "Exact median with PERCENTILE_CONT, not APPROX_QUANTILES. LIMIT 1 keeps one of the identical rows.",
+    "Årsmodell is model_year. Rounded to 2 decimals.",
+]
+sql = '''
+SELECT ROUND(PERCENTILE_CONT(odometer_miles, 0.5) OVER (), 2) AS median_odometer_miles
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'tesla'
+  AND model_year = 2020
+  AND odometer_miles IS NOT NULL
+LIMIT 1
+'''
+
+[q11]
+notes = [
+    "Nyskick means condition = 'like new', as the question says. Condition 'new' is not included.",
+    "Giltigt pris means price_usd is not NULL (cleaning kept 1,000 to 200,000 USD).",
+    "Exact median with PERCENTILE_CONT, not APPROX_QUANTILES. LIMIT 1 keeps one of the identical rows.",
+    "Rounded to 2 decimals.",
+]
+sql = '''
+SELECT ROUND(PERCENTILE_CONT(price_usd, 0.5) OVER (), 2) AS median_price_usd
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'bmw'
+  AND condition = 'like new'
+  AND price_usd IS NOT NULL
+LIMIT 1
+'''
+
+[q12]
+notes = [
+    "Medelpris is the arithmetic mean. Kalifornien is the state, 'ca'.",
+    "Giltigt pris means price_usd is not NULL (cleaning kept 1,000 to 200,000 USD). AVG skips NULLs anyway; the filter makes it explicit.",
+    "Covers all Jeep listings, any condition. Rounded to 2 decimals.",
+]
+sql = '''
+SELECT ROUND(AVG(price_usd), 2) AS mean_price_usd
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'jeep'
+  AND state = 'ca'
+  AND price_usd IS NOT NULL
+'''
+
+[q13]
+notes = [
+    "Begagnad excludes listings without a condition: q03 and q16 say explicitly that they are included, this question does not. condition != 'new' is never true for NULL; IS NOT NULL makes that explicit.",
+    "The model texts are exactly the six in the question, matched anywhere in the lowercased model. Other spellings, such as 'g 550', are not matched.",
+    "Giltigt pris means price_usd is not NULL (cleaning kept 1,000 to 200,000 USD).",
+    "Exact median with PERCENTILE_CONT, not APPROX_QUANTILES. LIMIT 1 keeps one of the identical rows. Rounded to 2 decimals.",
+]
+sql = '''
+SELECT ROUND(PERCENTILE_CONT(price_usd, 0.5) OVER (), 2) AS median_price_usd
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'mercedes-benz'
+  AND REGEXP_CONTAINS(LOWER(model), r'g550|g500|g63|g wagon|g-wagon|g-class')
+  AND condition IS NOT NULL
+  AND condition != 'new'
+  AND price_usd IS NOT NULL
+LIMIT 1
+'''
+
+[q14]
+top_n = 5
+ordered = false
+notes = [
+    "Florida is the state, 'fl'. Listings without a colour are excluded, as the question says.",
+    "'custom' is a value of paint_color and is ranked like any other colour.",
+    "The question asks which five, not for an order, so ordered = false.",
+    "LIMIT is top_n + 1: the sixth row is only for the tie check.",
+]
+sql = '''
+SELECT paint_color, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'bmw'
+  AND state = 'fl'
+  AND paint_color IS NOT NULL
+GROUP BY paint_color
+ORDER BY listings DESC, paint_color
+LIMIT 6
+'''
+
+[q15]
+top_n = 3
+ordered = false
+notes = [
+    "Boston-regionen is the Craigslist region 'boston', not the state of Massachusetts.",
+    "Listings without a manufacturer are excluded, as the question says.",
+    "The question asks which three, not for an order, so ordered = false.",
+    "LIMIT is top_n + 1: the fourth row is only for the tie check.",
+]
+sql = '''
+SELECT manufacturer, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE region = 'boston'
+  AND manufacturer IS NOT NULL
+GROUP BY manufacturer
+ORDER BY listings DESC, manufacturer
+LIMIT 4
+'''
+
+[q16]
+notes = [
+    "Begagnad means every condition except 'new', including NULL, as the question says.",
+    "IS DISTINCT FROM keeps the NULLs; condition != 'new' would silently drop them.",
+    "Arizona is the state, 'az'.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'lexus'
+  AND state = 'az'
+  AND condition IS DISTINCT FROM 'new'
+'''
+
+[q17]
+notes = [
+    "Medelmiltal is the arithmetic mean of the odometer reading in miles, as stored. It is not converted to kilometres or Swedish mil.",
+    "Giltigt miltal means odometer_miles is not NULL. Cleaning set readings above 500,000 to NULL, and 0 unless the condition is 'new'.",
+    "Arizona is the state, 'az'. Covers all Lexus listings there, any condition, including 'new'.",
+    "Rounded to 2 decimals.",
+]
+sql = '''
+SELECT ROUND(AVG(odometer_miles), 2) AS mean_odometer_miles
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'lexus'
+  AND state = 'az'
+  AND odometer_miles IS NOT NULL
+'''
+
+[q18]
+top_n = 3
+ordered = false
+notes = [
+    "Dieselbil means fuel = 'diesel'. Listings with fuel NULL or 'other' are not counted.",
+    "Ranks states by number of listings, not by share of the state's listings.",
+    "'dc' (District of Columbia) is ranked like a state, as the column stores it.",
+    "The question asks which three, not for an order, so ordered = false.",
+    "LIMIT is top_n + 1: the fourth row is only for the tie check.",
+]
+sql = '''
+SELECT state, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE fuel = 'diesel'
+GROUP BY state
+ORDER BY listings DESC, state
+LIMIT 4
+'''
+
+[q19]
+top_n = 5
+ordered = false
+notes = [
+    "Listings without a manufacturer are excluded, as the question says.",
+    "The question asks which five, not for an order, so ordered = false.",
+    "LIMIT is top_n + 1: the sixth row is only for the tie check.",
+]
+sql = '''
+SELECT manufacturer, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer IS NOT NULL
+GROUP BY manufacturer
+ORDER BY listings DESC, manufacturer
+LIMIT 6
+'''
+
+[q20]
+notes = [
+    "Titelstatus is title_status. The condition column also has a value 'salvage', which is a different thing and is not counted.",
+    "Listings without a title status are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE title_status = 'salvage'
+'''
+
+[q21]
+notes = [
+    "Pickup means type = 'pickup'. 'truck' is a separate body type and is not counted; q25 names both when both are meant.",
+    "Vit is paint_color = 'white', fyrhjulsdrift is drive = '4wd', Texas is the state 'tx'.",
+    "Listings where colour, drive or type is NULL are not counted. All three are often left blank, so the true number is probably higher.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE type = 'pickup'
+  AND paint_color = 'white'
+  AND drive = '4wd'
+  AND state = 'tx'
+'''
+
+[q22]
+notes = [
+    "Elbil means fuel = 'electric', as in q02. Hybrids are not counted.",
+    "2018 eller senare includes 2018. Listings without a model year are not counted.",
+    "Washington is the state, 'wa', as the question says.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE fuel = 'electric'
+  AND model_year >= 2018
+  AND state = 'wa'
+'''
+
+[q23]
+notes = [
+    "Lastbil means type = 'truck', as the question says. 'pickup' is not counted.",
+    "Under 20 000 dollar is strictly below 20,000 USD; a price of exactly 20,000 is not counted.",
+    "Giltigt pris means price_usd is not NULL. Prices below 1,000 USD were set to NULL in cleaning and are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE fuel = 'diesel'
+  AND type = 'truck'
+  AND price_usd IS NOT NULL
+  AND price_usd < 20000
+'''
+
+[q24]
+notes = [
+    "Merca is Swedish slang for Mercedes: manufacturer = 'mercedes-benz'.",
+    "New York is the state, 'ny', not the Craigslist region 'new york city'.",
+    "Counts every Mercedes-Benz listing, whatever its body type, so vans are included.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE manufacturer = 'mercedes-benz'
+  AND state = 'ny'
+'''
+
+[q25]
+notes = [
+    "Counts the body types 'truck' and 'pickup' together, as the question says.",
+    "Listings without a body type are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE type IN ('truck', 'pickup')
+'''
+
+[q26]
+notes = [
+    "Lades upp means posted_at. 1 maj 2021 is the UTC day, as the question says: from 00:00 up to but not including 00:00 on 2 May.",
+    "Local US posting dates differ: an evening listing on 30 April local time can fall on 1 May in UTC. Local time cannot be recovered from the stored data.",
+    "Listings without posted_at (68 in the source) are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE posted_at >= TIMESTAMP '2021-05-01 00:00:00+00'
+  AND posted_at < TIMESTAMP '2021-05-02 00:00:00+00'
+'''
+
+[q27]
+top_n = 1
+notes = [
+    "Weekdays use UTC day boundaries, as the question says. Sellers posted in US local time, so some evening listings move to the next weekday. Local time cannot be recovered from the stored data.",
+    "Ranks total listings per weekday, not the average per day. The period 4 April to 5 May 2021 has five each of Sunday, Monday, Tuesday and Wednesday but four each of Thursday, Friday and Saturday, which favours the first four.",
+    "The first and last day are partial: posting starts 4 April 07:00 UTC (a Sunday) and ends 5 May 04:24 UTC (a Wednesday).",
+    "Listings without posted_at (68 in the source) are not counted. The weekday is returned as its English name.",
+    "LIMIT is top_n + 1: the second row is only for the tie check.",
+]
+sql = '''
+SELECT FORMAT_TIMESTAMP('%A', posted_at, 'UTC') AS weekday, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE posted_at IS NOT NULL
+GROUP BY weekday
+ORDER BY listings DESC, weekday
+LIMIT 2
+'''
+
+[q28]
+notes = [
+    "April uses UTC month boundaries, as the question says: from 1 April 00:00 up to but not including 1 May 00:00.",
+    "The data starts on 4 April 2021 (07:00 UTC), so this counts the available part of April, not the whole month.",
+    "Sellers posted in US local time, so some listings from the evening of 30 April local time fall in May in UTC. Local time cannot be recovered from the stored data.",
+    "Listings without posted_at (68 in the source) are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE posted_at >= TIMESTAMP '2021-04-01 00:00:00+00'
+  AND posted_at < TIMESTAMP '2021-05-01 00:00:00+00'
+'''
+
+[q29]
+top_n = 1
+notes = [
+    "Dates use UTC day boundaries, as in q27 and as the question says. Sellers posted in US local time, so some evening listings move to the next date. Local time cannot be recovered from the stored data.",
+    "Listings without posted_at (68 in the source) are not counted.",
+    "LIMIT is top_n + 1: the second row is only for the tie check.",
+]
+sql = '''
+SELECT DATE(posted_at, 'UTC') AS posted_date, COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE posted_at IS NOT NULL
+GROUP BY posted_date
+ORDER BY listings DESC, posted_date
+LIMIT 2
+'''
+
+[q30]
+notes = [
+    "The weekend is two whole UTC days, as the question says: from Saturday 17 April 00:00 up to but not including Monday 19 April 00:00.",
+    "Sellers posted in US local time, so the local weekend covers slightly different listings. Local time cannot be recovered from the stored data.",
+    "Listings without posted_at (68 in the source) are not counted.",
+]
+sql = '''
+SELECT COUNT(*) AS listings
+FROM `vehicle-data-agent.vehicles.listings`
+WHERE posted_at >= TIMESTAMP '2021-04-17 00:00:00+00'
+  AND posted_at < TIMESTAMP '2021-04-19 00:00:00+00'
+'''

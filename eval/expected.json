@@ -1,0 +1,307 @@
+{
+  "generated_by": "vehicle_data_agent.reference. Do not edit.",
+  "reference_sha256": "5273426867e2ba4c2797738962faf814c8b1ddadd6bf2819edeb0cec9f6722a9",
+  "questions_sha256": "10645c7978eb50fdd791dc48dfd6eca29c773461a840cabb1c0966c5140762e8",
+  "table": {
+    "id": "vehicle-data-agent.vehicles.listings",
+    "num_rows": 426880,
+    "modified": "2026-12-17T14:16:05.384000+00:00"
+  },
+  "results": {
+    "q01": {
+      "bytes_processed": 4897359,
+      "rows": [
+        {
+          "listings": 5327
+        }
+      ]
+    },
+    "q02": {
+      "bytes_processed": 2294977,
+      "rows": [
+        {
+          "listings": 1698
+        }
+      ]
+    },
+    "q03": {
+      "bytes_processed": 2109201,
+      "rows": [
+        {
+          "listings": 425575
+        }
+      ]
+    },
+    "q04": {
+      "bytes_processed": 2109201,
+      "rows": [
+        {
+          "listings": 21178
+        }
+      ]
+    },
+    "q05": {
+      "bytes_processed": 4341482,
+      "rows": [
+        {
+          "listings": 336524
+        }
+      ]
+    },
+    "q06": {
+      "bytes_processed": 4341482,
+      "rows": [
+        {
+          "listings": 25118
+        }
+      ]
+    },
+    "q07": {
+      "bytes_processed": 2294977,
+      "rows": [
+        {
+          "listings": 5170
+        }
+      ]
+    },
+    "q08": {
+      "bytes_processed": 8302663,
+      "rows": [
+        {
+          "state": "ca",
+          "listings": 39
+        }
+      ]
+    },
+    "q09": {
+      "bytes_processed": 6233367,
+      "rows": [
+        {
+          "median_price_usd": 17500.0
+        }
+      ]
+    },
+    "q10": {
+      "bytes_processed": 9948239,
+      "rows": [
+        {
+          "median_odometer_miles": 9665.0
+        }
+      ]
+    },
+    "q11": {
+      "bytes_processed": 8342568,
+      "rows": [
+        {
+          "median_price_usd": 14350.0
+        }
+      ]
+    },
+    "q12": {
+      "bytes_processed": 7940887,
+      "rows": [
+        {
+          "mean_price_usd": 21424.5
+        }
+      ]
+    },
+    "q13": {
+      "bytes_processed": 14211832,
+      "rows": [
+        {
+          "median_price_usd": 78888.0
+        }
+      ]
+    },
+    "q14": {
+      "bytes_processed": 6911996,
+      "rows": [
+        {
+          "paint_color": "black",
+          "listings": 325
+        },
+        {
+          "paint_color": "white",
+          "listings": 216
+        },
+        {
+          "paint_color": "silver",
+          "listings": 162
+        },
+        {
+          "paint_color": "blue",
+          "listings": 155
+        },
+        {
+          "paint_color": "grey",
+          "listings": 57
+        }
+      ]
+    },
+    "q15": {
+      "bytes_processed": 8928912,
+      "rows": [
+        {
+          "manufacturer": "ford",
+          "listings": 401
+        },
+        {
+          "manufacturer": "toyota",
+          "listings": 306
+        },
+        {
+          "manufacturer": "chevrolet",
+          "listings": 272
+        }
+      ]
+    },
+    "q16": {
+      "bytes_processed": 7006560,
+      "rows": [
+        {
+          "listings": 190
+        }
+      ]
+    },
+    "q17": {
+      "bytes_processed": 8250455,
+      "rows": [
+        {
+          "mean_odometer_miles": 99144.97
+        }
+      ]
+    },
+    "q18": {
+      "bytes_processed": 4002497,
+      "rows": [
+        {
+          "state": "ca",
+          "listings": 3189
+        },
+        {
+          "state": "or",
+          "listings": 2796
+        },
+        {
+          "state": "tx",
+          "listings": 2257
+        }
+      ]
+    },
+    "q19": {
+      "bytes_processed": 3189839,
+      "rows": [
+        {
+          "manufacturer": "ford",
+          "listings": 70985
+        },
+        {
+          "manufacturer": "chevrolet",
+          "listings": 55064
+        },
+        {
+          "manufacturer": "toyota",
+          "listings": 34202
+        },
+        {
+          "manufacturer": "honda",
+          "listings": 21269
+        },
+        {
+          "manufacturer": "nissan",
+          "listings": 19067
+        }
+      ]
+    },
+    "q20": {
+      "bytes_processed": 2953836,
+      "rows": [
+        {
+          "listings": 3868
+        }
+      ]
+    },
+    "q21": {
+      "bytes_processed": 7541159,
+      "rows": [
+        {
+          "listings": 551
+        }
+      ]
+    },
+    "q22": {
+      "bytes_processed": 7407801,
+      "rows": [
+        {
+          "listings": 19
+        }
+      ]
+    },
+    "q23": {
+      "bytes_processed": 7675942,
+      "rows": [
+        {
+          "listings": 1962
+        }
+      ]
+    },
+    "q24": {
+      "bytes_processed": 4897359,
+      "rows": [
+        {
+          "listings": 583
+        }
+      ]
+    },
+    "q25": {
+      "bytes_processed": 2337437,
+      "rows": [
+        {
+          "listings": 78789
+        }
+      ]
+    },
+    "q26": {
+      "bytes_processed": 3414496,
+      "rows": [
+        {
+          "listings": 27096
+        }
+      ]
+    },
+    "q27": {
+      "bytes_processed": 3414496,
+      "rows": [
+        {
+          "weekday": "Tuesday",
+          "listings": 78468
+        }
+      ]
+    },
+    "q28": {
+      "bytes_processed": 3414496,
+      "rows": [
+        {
+          "listings": 313144
+        }
+      ]
+    },
+    "q29": {
+      "bytes_processed": 3414496,
+      "rows": [
+        {
+          "posted_date": "2021-05-04",
+          "listings": 34294
+        }
+      ]
+    },
+    "q30": {
+      "bytes_processed": 3414496,
+      "rows": [
+        {
+          "listings": 17378
+        }
+      ]
+    }
+  }
+}

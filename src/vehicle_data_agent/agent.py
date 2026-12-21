@@ -3,7 +3,10 @@
 Every query is validated, dry-run, checked again from what BigQuery reports,
 and only then run, as the read-only service account. Problems the model can
 fix go back to it, for at most MAX_ATTEMPTS queries. After the first query that
-succeeds, the model answers from its rows.
+succeeds, the model answers from its rows. Until then it may decline instead.
+
+The numbers in every answer, also in a refusal, are traced to their sources.
+Whatever cannot be traced is recorded and shown as a warning, never removed.
 
 Never reads anything under eval/. The API key is read from the environment
 only, and is never printed.
@@ -25,9 +28,21 @@ from google.api_core.exceptions import BadRequest, GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
+from vehicle_data_agent.answer_check import (
+    DESCRIPTIONS,
+    NumberCheck,
+    check_numbers,
+    find_hedges,
+)
 from vehicle_data_agent.bq import MAX_BYTES_BILLED, build_job_config, make_client
 from vehicle_data_agent.load import TABLE_ID
-from vehicle_data_agent.prompt import TOOL, build_system_prompt
+from vehicle_data_agent.prompt import (
+    DECLINE_CATEGORIES,
+    DECLINE_NAME,
+    DECLINE_TOOL,
+    TOOL,
+    build_system_prompt,
+)
 from vehicle_data_agent.validate import sql_problems
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -69,6 +84,14 @@ class Attempt:
 
 
 @dataclass(frozen=True)
+class Decline:
+    """The model declined the question."""
+
+    category: str  # one of DECLINE_CATEGORIES
+    reason: str  # in Swedish; also the answer
+
+
+@dataclass(frozen=True)
 class AgentResult:
     """Everything about one question. sql, rows and bytes_processed belong together."""
 
@@ -78,7 +101,13 @@ class AgentResult:
     sql: str | None  # the query that ran and gave the rows; None when none did
     rows: list[dict]
     bytes_processed: int | None
+    declined: Decline | None
     answer: str
+    numbers: tuple[NumberCheck, ...]  # every number in the answer, with its sources
+    untraceable_numbers: tuple[str, ...]  # those without a source
+    # Those found only in the descriptions; always empty when no query succeeded.
+    description_only_numbers: tuple[str, ...]
+    hedges: tuple[str, ...]  # words such as "cirka" in the answer
 
 
 # --------------------------------------------------------------- BigQuery
@@ -142,15 +171,15 @@ def rows_as_json(rows: list[dict]) -> str:
 
 # ----------------------------------------------------------------- Claude
 
-def _ask(claude: anthropic.Anthropic, model: str, messages: list, *, may_query: bool):
-    """One response from the model."""
+def _ask(claude: anthropic.Anthropic, model: str, messages: list, *, may_call: bool):
+    """One response from the model. may_call: whether it may query or decline."""
     response = claude.messages.create(
         model=model,
         max_tokens=MAX_TOKENS,
         system=build_system_prompt(),
-        tools=[TOOL],
+        tools=[TOOL, DECLINE_TOOL],
         tool_choice=(
-            {"type": "auto", "disable_parallel_tool_use": True} if may_query else {"type": "none"}
+            {"type": "auto", "disable_parallel_tool_use": True} if may_call else {"type": "none"}
         ),
         output_config={"effort": EFFORT},
         messages=list(messages),
@@ -160,22 +189,36 @@ def _ask(claude: anthropic.Anthropic, model: str, messages: list, *, may_query: 
     return response
 
 
+def _read_decline(call) -> Decline:
+    """The decline the model asked for. Checked, because the category is counted later."""
+    category, reason = call.input["category"], call.input["reason"].strip()
+    if category not in DECLINE_CATEGORIES:
+        raise AgentError(f"The model declined with an unknown category: {category}")
+    if not reason:
+        raise AgentError("The model declined without a reason")
+    return Decline(category, reason)
+
+
 def answer_question(
     question: str,
     claude: anthropic.Anthropic,
     client: bigquery.Client,
     model: str = DEFAULT_MODEL,
 ) -> AgentResult:
-    """Let the model query until one query succeeds, then let it answer from the rows."""
+    """Let the model query until one query succeeds or it declines, then check its answer."""
     messages = [{"role": "user", "content": question}]
     attempts: list[Attempt] = []
     sql, rows, bytes_processed = None, [], None
+    declined = None
 
     while True:
-        may_query = sql is None and len(attempts) < MAX_ATTEMPTS
-        response = _ask(claude, model, messages, may_query=may_query)
+        may_call = sql is None and len(attempts) < MAX_ATTEMPTS
+        response = _ask(claude, model, messages, may_call=may_call)
         call = next((block for block in response.content if block.type == "tool_use"), None)
-        if call is None or not may_query:
+        if call is None or not may_call:
+            break
+        if call.name == DECLINE_NAME:
+            declined = _read_decline(call)
             break
 
         candidate = call.input["sql"]
@@ -205,9 +248,14 @@ def answer_question(
             }]},
         ]
 
-    answer = "".join(block.text for block in response.content if block.type == "text").strip()
+    if declined is not None:
+        answer = declined.reason
+    else:
+        answer = "".join(block.text for block in response.content if block.type == "text").strip()
     if not answer:
         raise AgentError("The model gave no answer text")
+
+    numbers = check_numbers(answer, question, rows, sql)
     return AgentResult(
         question=question,
         model=model,
@@ -215,15 +263,41 @@ def answer_question(
         sql=sql,
         rows=rows,
         bytes_processed=bytes_processed,
+        declined=declined,
         answer=answer,
+        numbers=numbers,
+        untraceable_numbers=tuple(n.text for n in numbers if not n.sources),
+        description_only_numbers=tuple(
+            n.text for n in numbers if sql is not None and n.sources == (DESCRIPTIONS,)
+        ),
+        hedges=find_hedges(answer),
     )
 
 
 # ------------------------------------------------------------------- main
 
+def render_warnings(result: AgentResult) -> list[str]:
+    """What the reader should know about the answer. Split by ";", as numbers may hold commas."""
+    lines = []
+    if result.untraceable_numbers:
+        lines.append(
+            f"WARNING: Numbers without a known source: {'; '.join(result.untraceable_numbers)}"
+        )
+    if result.hedges:
+        lines.append(f"WARNING: Vague words, so numbers may be inexact: {'; '.join(result.hedges)}")
+    if result.description_only_numbers:
+        lines.append(
+            "Only found in the table description, not in the result: "
+            f"{'; '.join(result.description_only_numbers)}"
+        )
+    return lines
+
+
 def render_result(result: AgentResult) -> str:
     """The answer with the SQL and rows behind it, taken from the run and not from the model."""
-    lines = [result.answer, ""]
+    lines = [result.answer, *render_warnings(result), ""]
+    if result.declined is not None:
+        lines.append(f"Declined: {result.declined.category}")
     if result.sql is None:
         lines.append("SQL: no query was run successfully.")
     else:

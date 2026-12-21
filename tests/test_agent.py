@@ -22,13 +22,20 @@ from vehicle_data_agent.agent import (
     NO_ATTEMPTS_LEFT,
     AgentError,
     Attempt,
+    Decline,
     answer_question,
     main,
     render_result,
 )
+from vehicle_data_agent.answer_check import NumberCheck
 from vehicle_data_agent.bq import MAX_BYTES_BILLED
 from vehicle_data_agent.load import TABLE_ID
-from vehicle_data_agent.prompt import TOOL, build_system_prompt
+from vehicle_data_agent.prompt import (
+    DECLINE_CATEGORIES,
+    DECLINE_TOOL,
+    TOOL,
+    build_system_prompt,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 SQL = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}` LIMIT 1"
@@ -47,6 +54,14 @@ def says(text: str, stop_reason: str = "end_turn"):
 
 def queries(sql: str):
     call = SimpleNamespace(type="tool_use", id=f"id-{sql}", name=TOOL["name"], input={"sql": sql})
+    return SimpleNamespace(stop_reason="tool_use", content=[call])
+
+
+def declines(category: str, reason: str = "Det kan jag inte svara på."):
+    call = SimpleNamespace(
+        type="tool_use", id="id-decline", name=DECLINE_TOOL["name"],
+        input={"category": category, "reason": reason},
+    )
     return SimpleNamespace(stop_reason="tool_use", content=[call])
 
 
@@ -114,13 +129,13 @@ def test_result_holds_the_query_its_rows_and_the_answer():
     assert result.answer == "Det finns 7."
 
 
-def test_requests_carry_the_prompt_the_tool_and_the_question():
+def test_requests_carry_the_prompt_both_tools_and_the_question():
     claude = FakeClaude(queries(SQL), says("7"))
     answer_question(QUESTION, claude, FakeBigQuery(), model="another-model")
     for request in claude.requests:
         assert request["model"] == "another-model"
         assert request["system"] == build_system_prompt()
-        assert request["tools"] == [TOOL]
+        assert request["tools"] == [TOOL, DECLINE_TOOL]
         assert request["messages"][0] == {"role": "user", "content": QUESTION}
 
 
@@ -252,6 +267,90 @@ def test_an_unfinished_response_is_an_error_not_an_answer(response):
         answer_question(QUESTION, FakeClaude(response), FakeBigQuery())
 
 
+# ---------------------------------------------------------------- decline
+
+@pytest.mark.parametrize("category", DECLINE_CATEGORIES)
+def test_a_decline_is_recorded_and_its_reason_is_the_answer(category):
+    claude, client = FakeClaude(declines(category, " Det går inte. ")), FakeBigQuery()
+    result = answer_question(QUESTION, claude, client)
+    assert result.declined == Decline(category, "Det går inte.")
+    assert result.answer == "Det går inte."
+    assert (result.attempts, result.sql, result.rows) == ((), None, [])
+    assert client.jobs == []
+    assert len(claude.requests) == 1
+
+
+def test_the_model_can_decline_after_a_failed_query():
+    claude = FakeClaude(queries(NO_LIMIT), declines("not_answerable"))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    assert result.declined.category == "not_answerable"
+    assert [attempt.sql for attempt in result.attempts] == [NO_LIMIT]
+
+
+@pytest.mark.parametrize("before", [
+    [queries(SQL)], [queries(NO_LIMIT)] * MAX_ATTEMPTS,
+], ids=["after_success", "out_of_attempts"])
+def test_a_decline_that_comes_too_late_is_an_error(before):
+    claude = FakeClaude(*before, declines("not_answerable"))
+    with pytest.raises(AgentError, match="no answer text"):
+        answer_question(QUESTION, claude, FakeBigQuery())
+    assert claude.requests[-1]["tool_choice"] == {"type": "none"}
+
+
+@pytest.mark.parametrize(("response", "message"), [
+    (declines("something_else"), "unknown category: something_else"),
+    (declines("other_data", " "), "without a reason"),
+], ids=["category", "reason"])
+def test_an_incomplete_decline_is_an_error(response, message):
+    with pytest.raises(AgentError, match=message):
+        answer_question(QUESTION, FakeClaude(response), FakeBigQuery())
+
+
+@pytest.mark.parametrize("responses", [
+    [queries(SQL), says("Det finns 7.")], [says("Det kan jag inte svara på.")],
+], ids=["answer", "refusal_as_text"])
+def test_only_the_decline_tool_counts_as_a_decline(responses):
+    result = answer_question(QUESTION, FakeClaude(*responses), FakeBigQuery())
+    assert result.declined is None
+
+
+# ------------------------------------------------------ numbers in answers
+# 8 is in the column descriptions; 7, 37 and 99 are not.
+
+def test_every_number_in_the_answer_is_recorded_with_its_sources():
+    claude = FakeClaude(queries(SQL), says("Det finns 7, inte 8 eller 99."))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    assert result.numbers == (
+        NumberCheck("7", ("rows",)), NumberCheck("8", ("descriptions",)), NumberCheck("99", ()),
+    )
+    assert result.untraceable_numbers == ("99",)
+    assert result.description_only_numbers == ("8",)
+
+
+def test_numbers_from_the_question_and_the_sql_are_traceable():
+    sql = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}` WHERE model_year = 1999 LIMIT 1"
+    claude = FakeClaude(queries(sql), says("7 av de 37 är från 1999."))
+    assert answer_question("Är det 37?", claude, FakeBigQuery()).untraceable_numbers == ()
+
+
+@pytest.mark.parametrize("responses", [
+    [declines("not_answerable", "Bara 8 av 99, inte 37.")],
+    [says("Bara 8 av 99, inte 37.")],
+    [*[queries(NO_LIMIT)] * MAX_ATTEMPTS, says("Bara 8 av 99, inte 37.")],
+], ids=["declined", "no_query", "out_of_attempts"])
+def test_without_a_successful_query_numbers_are_checked_but_descriptions_give_no_note(responses):
+    result = answer_question("Är det 37?", FakeClaude(*responses), FakeBigQuery())
+    assert result.untraceable_numbers == ("99",)
+    assert result.description_only_numbers == ()
+
+
+@pytest.mark.parametrize("responses", [
+    [queries(SQL), says("Cirka 7.")], [declines("other_data", "Cirka allt saknas.")],
+], ids=["answer", "declined"])
+def test_hedge_words_are_recorded(responses):
+    assert answer_question(QUESTION, FakeClaude(*responses), FakeBigQuery()).hedges == ("Cirka",)
+
+
 # ------------------------------------------------------------ command line
 
 def test_output_shows_answer_sql_rows_and_failed_attempts():
@@ -268,6 +367,35 @@ def test_output_shows_answer_sql_rows_and_failed_attempts():
 def test_output_says_when_no_query_ran():
     text = render_result(answer_question(QUESTION, FakeClaude(says("Nej.")), FakeBigQuery()))
     assert "no query was run" in text
+
+
+def test_warnings_are_shown_directly_below_the_answer():
+    claude = FakeClaude(queries(SQL), says("Drygt 7, 8, 3,5 och 99."))
+    text = render_result(answer_question(QUESTION, claude, FakeBigQuery()))
+    assert text.split("\n")[:5] == [
+        "Drygt 7, 8, 3,5 och 99.",
+        "WARNING: Numbers without a known source: 3,5; 99",
+        "WARNING: Vague words, so numbers may be inexact: Drygt",
+        "Only found in the table description, not in the result: 8",
+        "",
+    ]
+
+
+def test_an_answer_with_nothing_to_warn_about_has_no_warnings():
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    text = render_result(answer_question(QUESTION, claude, FakeBigQuery()))
+    assert text.startswith("Det finns 7.\n\nSQL:")
+
+
+def test_output_shows_a_decline_with_its_category_and_warnings():
+    claude = FakeClaude(declines("modify_data", "Jag ändrar inte 99 annonser."))
+    text = render_result(answer_question(QUESTION, claude, FakeBigQuery()))
+    assert text == (
+        "Jag ändrar inte 99 annonser.\n"
+        "WARNING: Numbers without a known source: 99\n\n"
+        "Declined: modify_data\n"
+        "SQL: no query was run successfully."
+    )
 
 
 def run_main(argv: list[str], claude: FakeClaude) -> int:

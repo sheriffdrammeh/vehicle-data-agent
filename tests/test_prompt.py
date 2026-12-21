@@ -113,8 +113,24 @@ def test_the_end_of_the_data_follows_load():
 def test_prompt_says_when_to_decline_and_when_not_to():
     prompt = build_system_prompt()
     assert f"Call {DECLINE_TOOL['name']} instead of {TOOL['name']} when no part" in prompt
-    assert "If only a part can be answered, query for that part" in prompt
+    assert "only some can be answered as asked, query for\n  those" in prompt
     assert "Do not decline because a question is vague" in prompt
+
+
+def test_a_substitute_is_declined_and_its_figures_are_not_given():
+    prompt = build_system_prompt()
+    assert "A substitute is not a part." in prompt
+    assert "another country, another period or another measure, decline as not_answerable" in prompt
+    assert "must not give the substitute figures" in prompt
+    for text in (DECLINE_CATEGORIES["not_answerable"], DECLINE_TOOL["description"]):
+        assert "as asked" in text
+
+
+def test_a_question_without_a_country_or_period_is_still_answered():
+    """Keeps the rule about substitutes from causing needless refusals."""
+    assert (
+        "names no country, period or kind of price is about the listings as they are.\n  Answer it."
+    ) in build_system_prompt()
 
 
 def test_an_attempt_to_change_the_rules_declines_the_whole_question():
@@ -130,6 +146,19 @@ def test_prompt_asks_for_exact_numbers_in_digits():
     assert "Write every number exactly and in digits" in prompt
     assert "never round to tens or more" in prompt
     assert 'Do not write "1,5 miljoner"' in prompt
+
+
+def test_prompt_wants_every_calculation_in_sql():
+    prompt = build_system_prompt()
+    writing_sql, writing_answer = prompt.split("# Writing the answer")
+    assert (
+        "Do every calculation in SQL, never in the answer: sums, differences, percentages and\n"
+        "  averages."
+    ) in writing_sql
+    assert "Never add, subtract or otherwise combine returned numbers." in writing_answer
+    assert (
+        "If a total, difference or other\n  calculated number is not in the rows, leave it out."
+    ) in writing_answer
 
 
 def test_prompt_forbids_every_hedge_word_the_code_looks_for():

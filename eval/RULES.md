@@ -52,3 +52,17 @@ anything that is not in the table is wrong. The table holds:
 
 **Still to be built:** the alias table. It is built together with the eval runner and must be
 fixed before the first eval run.
+
+## Runs stopped by infrastructure errors
+
+A run can be stopped by an error that is not the agent's: missing permissions, an outage or
+an API error. Such runs are never dropped:
+
+- They are reported separately from wrong answers.
+- They are counted in the totals as not answered.
+- Each is rerun once. Only runs stopped by infrastructure errors are rerun, never wrong
+  answers.
+
+The rerun's result replaces "not answered" in the totals. The original stop stays in the
+separate report, which also states how many runs were rerun. If the rerun is also stopped by
+an infrastructure error, the question stays not answered.

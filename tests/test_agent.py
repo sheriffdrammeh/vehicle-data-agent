@@ -1,0 +1,349 @@
+"""Tests for the agent with fake Claude and BigQuery clients. No network, no real key."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from google.api_core.exceptions import BadRequest, Forbidden
+
+from vehicle_data_agent import agent as module
+from vehicle_data_agent.agent import (
+    DEFAULT_MODEL,
+    JOB_TIMEOUT,
+    MAX_ATTEMPTS,
+    MAX_RESULT_CHARS,
+    NO_ATTEMPTS_LEFT,
+    AgentError,
+    Attempt,
+    answer_question,
+    main,
+    render_result,
+)
+from vehicle_data_agent.bq import MAX_BYTES_BILLED
+from vehicle_data_agent.load import TABLE_ID
+from vehicle_data_agent.prompt import TOOL, build_system_prompt
+
+REPO = Path(__file__).resolve().parents[1]
+SQL = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}` LIMIT 1"
+NO_LIMIT = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}`"
+ROWS = [{"n": 7}]
+QUESTION = "Hur många?"
+
+
+# ------------------------------------------------------------------ fakes
+
+def says(text: str, stop_reason: str = "end_turn"):
+    return SimpleNamespace(
+        stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)]
+    )
+
+
+def queries(sql: str):
+    call = SimpleNamespace(type="tool_use", id=f"id-{sql}", name=TOOL["name"], input={"sql": sql})
+    return SimpleNamespace(stop_reason="tool_use", content=[call])
+
+
+class FakeClaude:
+    """Gives the scripted responses in order and records every request."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **request):
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+
+class FakeBigQuery:
+    """Records every job. Dry runs report `dry`; real runs give rows or raise `error`."""
+
+    def __init__(self, rows=ROWS, error=None, dry_error=None, **dry):
+        self.rows, self.error, self.dry_error = rows, error, dry_error
+        self.dry = {"statement_type": "SELECT", "tables": [TABLE_ID], "bytes": 1_000} | dry
+        self.jobs, self.waits = [], []
+
+    def query(self, sql, *, job_config, **options):
+        self.jobs.append(SimpleNamespace(sql=sql, config=job_config, options=options))
+        if job_config.dry_run and self.dry_error:
+            raise self.dry_error
+        tables = [
+            SimpleNamespace(**dict(zip(("project", "dataset_id", "table_id"), t.split("."))))
+            for t in self.dry["tables"]
+        ]
+        return SimpleNamespace(
+            statement_type=self.dry["statement_type"], referenced_tables=tables,
+            total_bytes_processed=self.dry["bytes"], result=self._result,
+        )
+
+    def _result(self, **options):
+        self.waits.append(options)
+        if self.error:
+            raise self.error
+        return self.rows
+
+    @property
+    def runs(self) -> list[bool]:
+        """For each job, in order, whether it was a dry run."""
+        return [job.config.dry_run for job in self.jobs]
+
+
+def tool_result(claude: FakeClaude, request: int) -> dict:
+    """The tool result that request number `request` ends with."""
+    (block,) = claude.requests[request]["messages"][-1]["content"]
+    return block
+
+
+# ------------------------------------------------------------ one question
+
+def test_result_holds_the_query_its_rows_and_the_answer():
+    claude, client = FakeClaude(queries(SQL), says("Det finns 7.")), FakeBigQuery()
+    result = answer_question(QUESTION, claude, client)
+    assert result.question == QUESTION
+    assert result.model == DEFAULT_MODEL
+    assert result.attempts == (Attempt(SQL, (), None),)
+    assert (result.sql, result.rows, result.bytes_processed) == (SQL, ROWS, 1_000)
+    assert result.answer == "Det finns 7."
+
+
+def test_requests_carry_the_prompt_the_tool_and_the_question():
+    claude = FakeClaude(queries(SQL), says("7"))
+    answer_question(QUESTION, claude, FakeBigQuery(), model="another-model")
+    for request in claude.requests:
+        assert request["model"] == "another-model"
+        assert request["system"] == build_system_prompt()
+        assert request["tools"] == [TOOL]
+        assert request["messages"][0] == {"role": "user", "content": QUESTION}
+
+
+def test_history_is_only_appended_to():
+    claude = FakeClaude(queries(NO_LIMIT), queries(SQL), says("7"))
+    answer_question(QUESTION, claude, FakeBigQuery())
+    histories = [request["messages"] for request in claude.requests]
+    assert [len(history) for history in histories] == [1, 3, 5]
+    for before, after in zip(histories, histories[1:]):
+        assert after[: len(before)] == before
+
+
+def test_rows_go_to_the_model_and_no_second_query_is_possible():
+    claude = FakeClaude(queries(SQL), says("7"))
+    answer_question(QUESTION, claude, FakeBigQuery(rows=[{"day": date(2021, 4, 5), "färg": "é"}]))
+    block = tool_result(claude, 1)
+    assert json.loads(block["content"]) == [{"day": "2021-04-05", "färg": "é"}]
+    assert block["is_error"] is False
+    assert [r["tool_choice"]["type"] for r in claude.requests] == ["auto", "none"]
+
+
+def test_an_answer_without_a_query_has_no_sql():
+    client = FakeBigQuery()
+    result = answer_question(QUESTION, FakeClaude(says("Nej.")), client)
+    assert result.attempts == ()
+    assert (result.sql, result.rows, result.bytes_processed) == (None, [], None)
+    assert client.jobs == []
+
+
+# ---------------------------------------------------------------- BigQuery
+
+def test_invalid_sql_never_reaches_bigquery():
+    claude, client = FakeClaude(queries(NO_LIMIT), says("Nej.")), FakeBigQuery()
+    result = answer_question(QUESTION, claude, client)
+    assert client.jobs == []
+    (attempt,) = result.attempts
+    assert "Add a LIMIT" in attempt.problems[0]
+    assert attempt.error is None
+    assert result.sql is None
+    assert "Add a LIMIT" in tool_result(claude, 1)["content"]
+    assert tool_result(claude, 1)["is_error"] is True
+
+
+def test_every_query_is_dry_run_first_with_the_same_sql():
+    client = FakeBigQuery()
+    answer_question(QUESTION, FakeClaude(queries(SQL), says("7")), client)
+    assert client.runs == [True, False]
+    assert [job.sql for job in client.jobs] == [SQL, SQL]
+
+
+def test_every_job_is_capped_in_cost_and_time_and_skips_the_cache():
+    client = FakeBigQuery()
+    answer_question(QUESTION, FakeClaude(queries(SQL), says("7")), client)
+    assert JOB_TIMEOUT == 30
+    assert len(client.jobs) == 2
+    for job in client.jobs:
+        assert job.config.maximum_bytes_billed == MAX_BYTES_BILLED
+        assert job.config.use_query_cache is False
+        assert int(job.config.job_timeout_ms) == 35_000
+        assert job.options["timeout"] == JOB_TIMEOUT
+        assert job.options["retry"].timeout == JOB_TIMEOUT
+        assert job.options["job_retry"] is None
+    (wait,) = client.waits
+    assert wait["timeout"] == wait["retry"].timeout == JOB_TIMEOUT
+    assert wait["job_retry"] is None
+
+
+@pytest.mark.parametrize(("dry", "message"), [
+    ({"statement_type": "SCRIPT"}, "reads only"),
+    ({"tables": [TABLE_ID, "bigquery-public-data.usa_names.usa_1910_current"]}, "reads only"),
+    ({"tables": []}, "reads only"),
+    ({"bytes": MAX_BYTES_BILLED + 1}, "100,000,001 bytes"),
+], ids=["not_select", "other_table", "no_table", "too_many_bytes"])
+def test_a_query_that_fails_the_dry_run_check_is_not_run(dry, message):
+    client = FakeBigQuery(**dry)
+    result = answer_question(QUESTION, FakeClaude(queries(SQL), says("Nej.")), client)
+    assert client.runs == [True]
+    assert result.sql is None
+    assert result.attempts[0].problems == ()
+    assert message in result.attempts[0].error
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ({"dry_error": BadRequest("long text", errors=[{"message": "Unrecognized name"}])},
+     "BigQuery refused the query: Unrecognized name"),
+    ({"error": BadRequest("Division by zero")}, "BigQuery refused the query: Division by zero"),
+    ({"error": TimeoutError()}, "longer than 30 seconds"),
+    ({"rows": [{"all": "x" * MAX_RESULT_CHARS}]}, "too large"),
+], ids=["dry_run", "run", "timeout", "too_large"])
+def test_failures_the_model_can_fix_go_back_to_it(failure, message):
+    claude = FakeClaude(queries(SQL), says("Nej."))
+    result = answer_question(QUESTION, claude, FakeBigQuery(**failure))
+    assert message in result.attempts[0].error
+    assert message in tool_result(claude, 1)["content"]
+    assert (result.sql, result.rows, result.bytes_processed) == (None, [], None)
+
+
+def test_other_bigquery_errors_are_not_sent_to_the_model():
+    claude = FakeClaude(queries(SQL))
+    with pytest.raises(Forbidden):
+        answer_question(QUESTION, claude, FakeBigQuery(dry_error=Forbidden("no access")))
+    assert len(claude.requests) == 1
+
+
+# ---------------------------------------------------------------- attempts
+
+def test_the_model_can_correct_a_refused_query():
+    claude = FakeClaude(queries(NO_LIMIT), queries(SQL), says("7"))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    assert [attempt.sql for attempt in result.attempts] == [NO_LIMIT, SQL]
+    assert (result.sql, result.rows) == (SQL, ROWS)
+
+
+def test_attempts_are_limited_and_the_model_is_told():
+    assert MAX_ATTEMPTS == 3
+    claude = FakeClaude(*[queries(NO_LIMIT)] * MAX_ATTEMPTS, says("Kunde inte besvaras."))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    assert len(result.attempts) == MAX_ATTEMPTS
+    assert [r["tool_choice"]["type"] for r in claude.requests] == ["auto"] * 3 + ["none"]
+    told = [NO_ATTEMPTS_LEFT in tool_result(claude, i)["content"] for i in (1, 2, 3)]
+    assert told == [False, False, True]
+
+
+@pytest.mark.parametrize("response", [
+    says("Halvt sv", stop_reason="max_tokens"), says("", stop_reason="refusal"), says(" "),
+], ids=["max_tokens", "refusal", "no_text"])
+def test_an_unfinished_response_is_an_error_not_an_answer(response):
+    with pytest.raises(AgentError):
+        answer_question(QUESTION, FakeClaude(response), FakeBigQuery())
+
+
+# ------------------------------------------------------------ command line
+
+def test_output_shows_answer_sql_rows_and_failed_attempts():
+    claude = FakeClaude(queries(NO_LIMIT), queries(SQL), says("Det finns 7."))
+    text = render_result(answer_question(QUESTION, claude, FakeBigQuery()))
+    assert text.startswith("Det finns 7.\n")
+    assert f"SQL:\n{SQL}\n" in text
+    assert 'Rows (1):\n{"n": 7}\n' in text
+    assert "Bytes processed: 1,000" in text
+    assert "Attempt 1 failed: Add a LIMIT" in text
+    assert "Attempt 2" not in text
+
+
+def test_output_says_when_no_query_ran():
+    text = render_result(answer_question(QUESTION, FakeClaude(says("Nej.")), FakeBigQuery()))
+    assert "no query was run" in text
+
+
+def run_main(argv: list[str], claude: FakeClaude) -> int:
+    """main with fake clients. Also used by the subprocess below, so no monkeypatch."""
+    module.anthropic.Anthropic, original = lambda: claude, module.anthropic.Anthropic
+    module.make_client, original_client = FakeBigQuery, module.make_client
+    try:
+        return main(argv)
+    finally:
+        module.anthropic.Anthropic, module.make_client = original, original_client
+
+
+@pytest.mark.parametrize(("options", "model"), [([], DEFAULT_MODEL), (["--model", "m"], "m")])
+def test_cli_uses_the_chosen_model_and_never_prints_the_key(monkeypatch, capsys, options, model):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    assert run_main([QUESTION, *options], claude) == 0
+    assert claude.requests[0]["model"] == model
+    out, err = capsys.readouterr()
+    assert SQL in out
+    assert "not-a-real-key" not in out + err
+
+
+def test_cli_stops_without_a_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    claude = FakeClaude()
+    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY is not set"):
+        run_main([QUESTION], claude)
+    assert claude.requests == []
+
+
+# ------------------------------------------------------------------- eval/
+
+# Runs in a new process, because audit hooks cannot be removed and because the
+# other tests have already imported the modules that read eval/.
+ISOLATION_SCRIPT = """
+import os, pathlib, sys
+EVAL = os.path.realpath(sys.argv[1])
+touched = []
+
+def hook(event, args):
+    if event in ("open", "os.listdir", "os.scandir") and isinstance(args[0], (str, bytes)):
+        path = os.path.realpath(os.fsdecode(args[0]))
+        if path == EVAL or path.startswith(EVAL + os.sep):
+            touched.append(event)
+            raise PermissionError("blocked: a read under eval/")
+
+sys.addaudithook(hook)
+
+import test_agent as t
+t.run_main([t.QUESTION], t.FakeClaude(t.queries(t.NO_LIMIT), t.queries(t.SQL), t.says("7")))
+assert not touched, "the agent read something under eval/"
+
+loaded = {"vehicle_data_agent.reference", "vehicle_data_agent.split"} & set(sys.modules)
+assert not loaded, f"the agent imports {sorted(loaded)}"
+
+# The hook must really work, or the checks above prove nothing.
+rules = pathlib.Path(EVAL, "RULES.md")
+for read in (lambda: open(rules), rules.read_bytes, lambda: list(rules.parent.iterdir())):
+    try:
+        read()
+    except PermissionError:
+        continue
+    raise AssertionError("the hook did not block a read")
+print("ISOLATED")
+"""
+
+
+def test_the_agent_never_reads_eval_or_imports_the_modules_that_do():
+    run = subprocess.run(
+        [sys.executable, "-c", ISOLATION_SCRIPT, str(REPO / "eval")],
+        cwd=REPO, capture_output=True, text=True, timeout=60,
+        env=os.environ | {
+            "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), *sys.path]),
+            "ANTHROPIC_API_KEY": "not-a-real-key",
+        },
+    )
+    assert run.returncode == 0, run.stderr[-1_000:]
+    assert run.stdout.endswith("ISOLATED\n")

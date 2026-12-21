@@ -22,21 +22,11 @@ import tomllib
 from datetime import date
 from pathlib import Path
 
-import google.auth
-from google.auth import impersonated_credentials
 from google.cloud import bigquery
 
-from vehicle_data_agent.load import (
-    LOCATION,
-    PROJECT_ID,
-    SCOPES,
-    TABLE_ID,
-    check_user_credentials,
-)
+from vehicle_data_agent.bq import build_job_config, make_client
+from vehicle_data_agent.load import TABLE_ID
 from vehicle_data_agent.split import sha256_hex
-
-AGENT_SERVICE_ACCOUNT = f"data-agent-reader@{PROJECT_ID}.iam.gserviceaccount.com"
-MAX_BYTES_BILLED = 100_000_000  # per query
 
 # Top-list queries must return the ranked count under this name.
 RANK_COLUMN = "listings"
@@ -166,27 +156,6 @@ def render_expected(
 
 
 # --------------------------------------------------------------- BigQuery
-
-def build_job_config() -> bigquery.QueryJobConfig:
-    """Capped cost, and no cache: a cache hit would report 0 bytes processed."""
-    return bigquery.QueryJobConfig(
-        maximum_bytes_billed=MAX_BYTES_BILLED,
-        use_query_cache=False,
-        use_legacy_sql=False,
-    )
-
-
-def make_client() -> bigquery.Client:
-    """A client that acts as the agent's service account, from your own login."""
-    source, _ = google.auth.default(scopes=SCOPES)
-    check_user_credentials(source)
-    credentials = impersonated_credentials.Credentials(
-        source_credentials=source,
-        target_principal=AGENT_SERVICE_ACCOUNT,
-        target_scopes=list(SCOPES),
-    )
-    return bigquery.Client(project=PROJECT_ID, credentials=credentials, location=LOCATION)
-
 
 def run_reference(client: bigquery.Client, reference: dict) -> dict:
     """Run every query; return results by id, or fail listing every problem found."""

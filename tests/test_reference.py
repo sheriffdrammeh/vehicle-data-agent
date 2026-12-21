@@ -9,11 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from vehicle_data_agent import reference as module
+from vehicle_data_agent.bq import MAX_BYTES_BILLED, build_job_config
 from vehicle_data_agent.load import TABLE_ID
 from vehicle_data_agent.reference import (
-    MAX_BYTES_BILLED,
     answer_rows,
-    build_job_config,
     check_reference,
     check_result,
     entry_problems,

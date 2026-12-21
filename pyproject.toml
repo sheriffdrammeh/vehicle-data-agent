@@ -7,9 +7,13 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "anthropic>=2.23.0",
     "google-cloud-bigquery>=3.47.2",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
+    # Pinned to one minor release: minors may break compatibility, and the SQL
+    # validator depends on how this library parses. Rerun its tests when upgrading.
+    "sqlglot>=30.41.0,<30.42",
 ]
 
 [project.scripts]

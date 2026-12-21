@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -10,12 +11,15 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
+import anthropic
 import pytest
-from google.api_core.exceptions import BadRequest, Forbidden
+from google.api_core.exceptions import BadRequest, Forbidden, RetryError
+from google.auth.exceptions import RefreshError
 
 from vehicle_data_agent import agent as module
 from vehicle_data_agent.agent import (
     DEFAULT_MODEL,
+    INFRASTRUCTURE_ERRORS,
     JOB_TIMEOUT,
     MAX_ATTEMPTS,
     MAX_RESULT_CHARS,
@@ -23,11 +27,12 @@ from vehicle_data_agent.agent import (
     AgentError,
     Attempt,
     Decline,
+    ModelCall,
     answer_question,
     main,
     render_result,
+    total_cost,
 )
-from vehicle_data_agent.answer_check import NumberCheck
 from vehicle_data_agent.bq import MAX_BYTES_BILLED
 from vehicle_data_agent.load import TABLE_ID
 from vehicle_data_agent.prompt import (
@@ -42,19 +47,25 @@ SQL = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}` LIMIT 1"
 NO_LIMIT = f"SELECT COUNT(*) AS n FROM `{TABLE_ID}`"
 ROWS = [{"n": 7}]
 QUESTION = "Hur många?"
+# With the default model: 1,000 x $2 + 100 x $10 per million = $0.003. The API
+# reports None for the cache when it is not used.
+USAGE = SimpleNamespace(
+    input_tokens=1_000, output_tokens=100,
+    cache_creation_input_tokens=None, cache_read_input_tokens=None,
+)
 
 
 # ------------------------------------------------------------------ fakes
 
-def says(text: str, stop_reason: str = "end_turn"):
+def says(text: str, stop_reason: str = "end_turn", usage=USAGE):
     return SimpleNamespace(
-        stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)]
+        stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)], usage=usage
     )
 
 
 def queries(sql: str):
     call = SimpleNamespace(type="tool_use", id=f"id-{sql}", name=TOOL["name"], input={"sql": sql})
-    return SimpleNamespace(stop_reason="tool_use", content=[call])
+    return SimpleNamespace(stop_reason="tool_use", content=[call], usage=USAGE)
 
 
 def declines(category: str, reason: str = "Det kan jag inte svara på."):
@@ -62,7 +73,7 @@ def declines(category: str, reason: str = "Det kan jag inte svara på."):
         type="tool_use", id="id-decline", name=DECLINE_TOOL["name"],
         input={"category": category, "reason": reason},
     )
-    return SimpleNamespace(stop_reason="tool_use", content=[call])
+    return SimpleNamespace(stop_reason="tool_use", content=[call], usage=USAGE)
 
 
 class FakeClaude:
@@ -320,9 +331,9 @@ def test_only_the_decline_tool_counts_as_a_decline(responses):
 def test_every_number_in_the_answer_is_recorded_with_its_sources():
     claude = FakeClaude(queries(SQL), says("Det finns 7, inte 8 eller 99."))
     result = answer_question(QUESTION, claude, FakeBigQuery())
-    assert result.numbers == (
-        NumberCheck("7", ("rows",)), NumberCheck("8", ("descriptions",)), NumberCheck("99", ()),
-    )
+    assert [(check.text, check.sources) for check in result.numbers] == [
+        ("7", ("rows",)), ("8", ("descriptions",)), ("99", ()),
+    ]
     assert result.untraceable_numbers == ("99",)
     assert result.description_only_numbers == ("8",)
 
@@ -349,6 +360,75 @@ def test_without_a_successful_query_numbers_are_checked_but_descriptions_give_no
 ], ids=["answer", "declined"])
 def test_hedge_words_are_recorded(responses):
     assert answer_question(QUESTION, FakeClaude(*responses), FakeBigQuery()).hedges == ("Cirka",)
+
+
+# ---------------------------------------------------------------- tracing
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock that moves one second every time it is read."""
+    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+
+
+def test_every_model_call_is_recorded(clock):
+    cached = SimpleNamespace(
+        input_tokens=10, output_tokens=20,
+        cache_creation_input_tokens=30, cache_read_input_tokens=40,
+    )
+    claude = FakeClaude(queries(NO_LIMIT), queries(SQL), says("Det finns 7.", usage=cached))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    plain = ModelCall(1_000, 100, 0, 0, latency_seconds=1, cost_usd=pytest.approx(0.003))
+    assert result.calls == (
+        plain, plain,
+        ModelCall(10, 20, 30, 40, latency_seconds=1, cost_usd=pytest.approx(0.000299)),
+    )
+
+
+def test_total_latency_covers_the_whole_question(clock):
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    result = answer_question(QUESTION, claude, FakeBigQuery())
+    # Read at the start, twice per call and at the end: 0 to 5.
+    assert result.latency_seconds == 5
+
+
+def test_total_cost_is_the_sum_of_the_calls():
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    assert answer_question(QUESTION, claude, FakeBigQuery()).cost_usd == pytest.approx(0.006)
+
+
+def test_a_model_without_a_price_has_an_unknown_cost():
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    result = answer_question(QUESTION, claude, FakeBigQuery(), model="another-model")
+    assert result.cost_usd is None
+    assert [call.cost_usd for call in result.calls] == [None, None]
+    assert result.calls[0].input_tokens == 1_000
+
+
+def test_one_unknown_cost_makes_the_total_unknown():
+    known, unknown = ModelCall(1, 1, 0, 0, 1, 0.5), ModelCall(1, 1, 0, 0, 1, None)
+    assert total_cost([known, known]) == 1.0
+    assert total_cost([known, unknown]) is None
+    assert total_cost([]) == 0
+
+
+@pytest.mark.parametrize(("responses", "client", "error"), [
+    ([queries(SQL)], FakeBigQuery(error=Forbidden("no access")), Forbidden),
+    ([says("Halvt sv", stop_reason="max_tokens")], FakeBigQuery(), AgentError),
+], ids=["infrastructure", "cut_off"])
+def test_calls_made_before_an_error_are_kept(responses, client, error):
+    calls = []
+    with pytest.raises(error):
+        answer_question(QUESTION, FakeClaude(*responses), client, calls=calls)
+    assert [call.output_tokens for call in calls] == [100]
+
+
+def test_infrastructure_errors_are_not_the_agents_own():
+    for error in (
+        anthropic.AuthenticationError, anthropic.RateLimitError, anthropic.APITimeoutError,
+        anthropic.InternalServerError, Forbidden, RetryError, RefreshError,
+    ):
+        assert issubclass(error, INFRASTRUCTURE_ERRORS)
+    assert not issubclass(AgentError, INFRASTRUCTURE_ERRORS)
 
 
 # ------------------------------------------------------------ command line
@@ -387,14 +467,27 @@ def test_an_answer_with_nothing_to_warn_about_has_no_warnings():
     assert text.startswith("Det finns 7.\n\nSQL:")
 
 
-def test_output_shows_a_decline_with_its_category_and_warnings():
+@pytest.mark.parametrize(("model", "cost"), [
+    (DEFAULT_MODEL, "$0.0060"), ("another-model", "unknown"),
+])
+def test_output_ends_with_tokens_time_and_cost(clock, model, cost):
+    claude = FakeClaude(queries(SQL), says("Det finns 7."))
+    text = render_result(answer_question(QUESTION, claude, FakeBigQuery(), model=model))
+    assert text.endswith(
+        "\n\nModel calls: 2, tokens: 2,000 in and 200 out, time: 5.0 s, "
+        f"estimated cost: {cost}"
+    )
+
+
+def test_output_shows_a_decline_with_its_category_and_warnings(clock):
     claude = FakeClaude(declines("modify_data", "Jag ändrar inte 99 annonser."))
     text = render_result(answer_question(QUESTION, claude, FakeBigQuery()))
     assert text == (
         "Jag ändrar inte 99 annonser.\n"
         "WARNING: Numbers without a known source: 99\n\n"
         "Declined: modify_data\n"
-        "SQL: no query was run successfully."
+        "SQL: no query was run successfully.\n\n"
+        "Model calls: 1, tokens: 1,000 in and 100 out, time: 3.0 s, estimated cost: $0.0030"
     )
 
 
@@ -449,7 +542,8 @@ import test_agent as t
 t.run_main([t.QUESTION], t.FakeClaude(t.queries(t.NO_LIMIT), t.queries(t.SQL), t.says("7")))
 assert not touched, "the agent read something under eval/"
 
-loaded = {"vehicle_data_agent.reference", "vehicle_data_agent.split"} & set(sys.modules)
+EVAL_MODULES = ("reference", "split", "evaluate")
+loaded = {f"vehicle_data_agent.{name}" for name in EVAL_MODULES} & set(sys.modules)
 assert not loaded, f"the agent imports {sorted(loaded)}"
 
 # The hook must really work, or the checks above prove nothing.

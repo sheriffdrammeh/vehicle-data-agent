@@ -7,6 +7,7 @@ succeeds, the model answers from its rows. Until then it may decline instead.
 
 The numbers in every answer, also in a refusal, are traced to their sources.
 Whatever cannot be traced is recorded and shown as a warning, never removed.
+Every model call is recorded with its tokens, latency and estimated cost.
 
 Never reads anything under eval/. The API key is read from the environment
 only, and is never printed.
@@ -21,6 +22,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import anthropic
@@ -36,6 +39,7 @@ from vehicle_data_agent.answer_check import (
 )
 from vehicle_data_agent.bq import MAX_BYTES_BILLED, build_job_config, make_client
 from vehicle_data_agent.load import TABLE_ID
+from vehicle_data_agent.pricing import cost_usd
 from vehicle_data_agent.prompt import (
     DECLINE_CATEGORIES,
     DECLINE_NAME,
@@ -62,6 +66,11 @@ RETRY = bigquery.DEFAULT_RETRY.with_timeout(JOB_TIMEOUT)  # the default retries 
 NO_ATTEMPTS_LEFT = (
     "No attempts are left. Say that the question could not be answered, and give no numbers."
 )
+
+
+# Missing permissions, outages and API errors: not the agent's fault. The Google
+# client turns network errors into these too, once its retries have run out.
+INFRASTRUCTURE_ERRORS = (anthropic.APIError, GoogleAPIError, GoogleAuthError)
 
 
 class AgentError(Exception):
@@ -92,6 +101,18 @@ class Decline:
 
 
 @dataclass(frozen=True)
+class ModelCall:
+    """One response from the model, whatever came of it."""
+
+    input_tokens: int  # not counting the cached ones below
+    output_tokens: int
+    cache_write_tokens: int
+    cache_read_tokens: int
+    latency_seconds: float  # including the client's own retries
+    cost_usd: float | None  # estimated; None when the model has no price
+
+
+@dataclass(frozen=True)
 class AgentResult:
     """Everything about one question. sql, rows and bytes_processed belong together."""
 
@@ -108,6 +129,9 @@ class AgentResult:
     # Those found only in the descriptions; always empty when no query succeeded.
     description_only_numbers: tuple[str, ...]
     hedges: tuple[str, ...]  # words such as "cirka" in the answer
+    calls: tuple[ModelCall, ...]
+    latency_seconds: float  # for the whole question, including BigQuery
+    cost_usd: float | None  # for all calls together; BigQuery is not included
 
 
 # --------------------------------------------------------------- BigQuery
@@ -171,8 +195,34 @@ def rows_as_json(rows: list[dict]) -> str:
 
 # ----------------------------------------------------------------- Claude
 
-def _ask(claude: anthropic.Anthropic, model: str, messages: list, *, may_call: bool):
-    """One response from the model. may_call: whether it may query or decline."""
+def _record_call(model: str, usage, latency_seconds: float) -> ModelCall:
+    tokens = {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cache_write_tokens": usage.cache_creation_input_tokens or 0,  # may be None
+        "cache_read_tokens": usage.cache_read_input_tokens or 0,
+    }
+    return ModelCall(
+        **tokens, latency_seconds=latency_seconds, cost_usd=cost_usd(model, **tokens)
+    )
+
+
+def total_cost(calls: Iterable[ModelCall]) -> float | None:
+    """The cost of all calls; None when any of them has an unknown cost."""
+    costs = [call.cost_usd for call in calls]
+    return None if None in costs else sum(costs)
+
+
+def _ask(
+    claude: anthropic.Anthropic,
+    model: str,
+    messages: list,
+    calls: list[ModelCall],
+    *,
+    may_call: bool,
+):
+    """One response from the model, recorded in calls. may_call: may it query or decline?"""
+    start = time.perf_counter()
     response = claude.messages.create(
         model=model,
         max_tokens=MAX_TOKENS,
@@ -184,6 +234,8 @@ def _ask(claude: anthropic.Anthropic, model: str, messages: list, *, may_call: b
         output_config={"effort": EFFORT},
         messages=list(messages),
     )
+    # Before the check below: a response that is cut off costs money too.
+    calls.append(_record_call(model, response.usage, time.perf_counter() - start))
     if response.stop_reason not in ("end_turn", "tool_use"):
         raise AgentError(f"The model stopped early: {response.stop_reason}")
     return response
@@ -204,8 +256,14 @@ def answer_question(
     claude: anthropic.Anthropic,
     client: bigquery.Client,
     model: str = DEFAULT_MODEL,
+    calls: list[ModelCall] | None = None,
 ) -> AgentResult:
-    """Let the model query until one query succeeds or it declines, then check its answer."""
+    """Let the model query until one query succeeds or it declines, then check its answer.
+
+    Pass an empty list as calls to keep the calls that were made before an error.
+    """
+    start = time.perf_counter()
+    calls = [] if calls is None else calls
     messages = [{"role": "user", "content": question}]
     attempts: list[Attempt] = []
     sql, rows, bytes_processed = None, [], None
@@ -213,7 +271,7 @@ def answer_question(
 
     while True:
         may_call = sql is None and len(attempts) < MAX_ATTEMPTS
-        response = _ask(claude, model, messages, may_call=may_call)
+        response = _ask(claude, model, messages, calls, may_call=may_call)
         call = next((block for block in response.content if block.type == "tool_use"), None)
         if call is None or not may_call:
             break
@@ -271,6 +329,9 @@ def answer_question(
             n.text for n in numbers if sql is not None and n.sources == (DESCRIPTIONS,)
         ),
         hedges=find_hedges(answer),
+        calls=tuple(calls),
+        latency_seconds=time.perf_counter() - start,
+        cost_usd=total_cost(calls),
     )
 
 
@@ -293,6 +354,19 @@ def render_warnings(result: AgentResult) -> list[str]:
     return lines
 
 
+def render_usage(result: AgentResult) -> str:
+    """Tokens, time and cost in one line. Input includes cached tokens."""
+    tokens_in = sum(
+        c.input_tokens + c.cache_write_tokens + c.cache_read_tokens for c in result.calls
+    )
+    tokens_out = sum(c.output_tokens for c in result.calls)
+    cost = "unknown" if result.cost_usd is None else f"${result.cost_usd:.4f}"
+    return (
+        f"Model calls: {len(result.calls)}, tokens: {tokens_in:,} in and {tokens_out:,} out, "
+        f"time: {result.latency_seconds:.1f} s, estimated cost: {cost}"
+    )
+
+
 def render_result(result: AgentResult) -> str:
     """The answer with the SQL and rows behind it, taken from the run and not from the model."""
     lines = [result.answer, *render_warnings(result), ""]
@@ -307,6 +381,7 @@ def render_result(result: AgentResult) -> str:
     for number, attempt in enumerate(result.attempts, start=1):
         if reasons := [*attempt.problems, *([attempt.error] if attempt.error else [])]:
             lines += ["", f"Attempt {number} failed: {' '.join(reasons)}", attempt.sql.strip()]
+    lines += ["", render_usage(result)]
     return "\n".join(lines)
 
 
@@ -324,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         result = answer_question(args.question, anthropic.Anthropic(), make_client(), args.model)
     except anthropic.AuthenticationError:
         raise SystemExit("Claude refused the API key. Check ANTHROPIC_API_KEY.") from None
-    except (AgentError, anthropic.APIError, GoogleAPIError, GoogleAuthError) as error:
+    except (AgentError, *INFRASTRUCTURE_ERRORS) as error:
         raise SystemExit(f"No answer. {type(error).__name__}: {error}") from error
     print(render_result(result))
     return 0

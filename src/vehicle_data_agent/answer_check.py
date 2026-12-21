@@ -29,19 +29,28 @@ ROWS, QUESTION, SQL, DESCRIPTIONS = "rows", "question", "sql", "descriptions"
 
 
 @dataclass(frozen=True)
-class NumberCheck:
-    """One number in the answer, as written, and every source it matches."""
+class Number:
+    """One number in Swedish text. start and end are its place in normalize(text)."""
 
     text: str
-    sources: tuple[str, ...]  # empty when the number is untraceable
+    value: Decimal | None  # None when it cannot be read, such as "hundratals"
+    start: int
+    end: int
+    decimals: int = 0
+    signed: bool = False
 
 
 @dataclass(frozen=True)
-class _Number:
-    text: str
-    value: Decimal | None  # None when it cannot be read, such as "hundratals"
-    decimals: int = 0
-    signed: bool = False
+class NumberCheck:
+    """One number in the answer and every source it matches."""
+
+    number: Number
+    sources: tuple[str, ...]  # empty when the number is untraceable
+
+    @property
+    def text(self) -> str:
+        """The number as written."""
+        return self.number.text
 
 
 # -------------------------------------------------------- reading Swedish
@@ -83,9 +92,14 @@ WORDS = {
 }
 
 
-def _read_swedish(text: str) -> Iterator[_Number]:
-    """Every number in Swedish text, in digits or words."""
-    text = unicodedata.normalize("NFC", text)
+def normalize(text: str) -> str:
+    """The text with letters such as "å" always written as one character."""
+    return unicodedata.normalize("NFC", text)
+
+
+def read_numbers(text: str) -> Iterator[Number]:
+    """Every number in Swedish text, in digits or words, in order."""
+    text = normalize(text)
     position = 0
     while match := TOKEN.search(text, position):
         position = match.end()
@@ -99,7 +113,7 @@ def _read_swedish(text: str) -> Iterator[_Number]:
             word = match["word"].lower()
             if word not in WORDS:
                 if LARGE_WORD.search(word):
-                    yield _Number(match[0], None)
+                    yield Number(match[0], None, match.start(), match.end())
                 continue
             value = Decimal(WORDS[word])
 
@@ -108,7 +122,8 @@ def _read_swedish(text: str) -> Iterator[_Number]:
             factor = SCALES[scale[1].lower()]
             value *= factor
             decimals = max(0, decimals - (len(str(factor)) - 1))
-        yield _Number(text[match.start():position], value, decimals, signed)
+        start = match.start()
+        yield Number(text[start:position], value, start, position, decimals, signed)
 
 
 # ----------------------------------------------------------- hedge words
@@ -120,7 +135,7 @@ HEDGE = re.compile(rf"\b(?:{'|'.join(HEDGES)})\b", re.IGNORECASE)
 
 def find_hedges(answer: str) -> tuple[str, ...]:
     """Every hedge word in the answer, in order and as written."""
-    return tuple(HEDGE.findall(unicodedata.normalize("NFC", answer)))
+    return tuple(HEDGE.findall(normalize(answer)))
 
 
 # --------------------------------------------------------------- sources
@@ -167,7 +182,7 @@ def _description_numbers() -> set[Decimal]:
 
 # ----------------------------------------------------------------- check
 
-def _matches(number: _Number, value: Decimal, *, rounded: bool = False) -> bool:
+def _matches(number: Number, value: Decimal, *, rounded: bool = False) -> bool:
     """Equal, or equal after rounding to the decimals shown; never to tens or more.
 
     Without a minus sign only the size is compared: "sjönk med 5" may come from -5.
@@ -189,12 +204,12 @@ def check_numbers(
     roundable, fixed = _row_numbers(rows)
     exact = {
         ROWS: fixed,
-        QUESTION: {n.value for n in _read_swedish(question) if n.value is not None},
+        QUESTION: {n.value for n in read_numbers(question) if n.value is not None},
         SQL: _sql_numbers(sql) if sql is not None else set(),
         DESCRIPTIONS: _description_numbers(),
     }
     checks = []
-    for number in _read_swedish(answer):
+    for number in read_numbers(answer):
         sources = []
         if number.value is not None:
             sources = [
@@ -202,5 +217,5 @@ def check_numbers(
                 if any(_matches(number, value) for value in values)
                 or (source == ROWS and any(_matches(number, v, rounded=True) for v in roundable))
             ]
-        checks.append(NumberCheck(number.text, tuple(sources)))
+        checks.append(NumberCheck(number, tuple(sources)))
     return tuple(checks)

@@ -19,9 +19,10 @@ from vehicle_data_agent.answer_check import (
     ROWS,
     SQL,
     WORDS,
-    NumberCheck,
     check_numbers,
     find_hedges,
+    normalize,
+    read_numbers,
 )
 from vehicle_data_agent.load import POSTED_AT_FIRST_DATE, SCHEMA, TABLE_DESCRIPTION, TABLE_ID
 from vehicle_data_agent.transform import MAX_PRICE_USD, MIN_PRICE_USD
@@ -36,9 +37,8 @@ def check(answer: str, *values, question: str = "", sql: str | None = None) -> d
 # ------------------------------------------------------------- the result
 
 def test_numbers_come_in_order_and_repeats_are_kept():
-    assert check_numbers("7, 99 och 7", "", [{"n": 7}], None) == (
-        NumberCheck("7", (ROWS,)), NumberCheck("99", ()), NumberCheck("7", (ROWS,)),
-    )
+    checks = check_numbers("7, 99 och 7", "", [{"n": 7}], None)
+    assert [(c.text, c.sources) for c in checks] == [("7", (ROWS,)), ("99", ()), ("7", (ROWS,))]
 
 
 def test_an_answer_without_numbers_has_nothing_to_check():
@@ -50,6 +50,33 @@ def test_every_matching_source_is_recorded():
     assert check("2015", 2015, question="Årsmodell 2015?", sql=sql) == {
         "2015": (ROWS, QUESTION, SQL, DESCRIPTIONS)
     }
+
+
+# ---------------------------------------------------- values and positions
+
+def test_numbers_are_read_with_their_value_and_place():
+    text = "Priset är 17 500,50 USD, sju tusen färre, inte hundratals."
+    numbers = list(read_numbers(text))
+    assert [(n.text, n.value) for n in numbers] == [
+        ("17 500,50", Decimal("17500.50")), ("sju tusen", Decimal(7_000)), ("hundratals", None),
+    ]
+    assert [text[n.start:n.end] for n in numbers] == [n.text for n in numbers]
+
+
+def test_places_refer_to_the_normalized_text():
+    text = "a\u030akte 37 mil"
+    (number,) = read_numbers(text)
+    assert normalize(text) == "åkte 37 mil"
+    assert normalize(text)[number.start:number.end] == "37"
+    assert normalize(text)[number.end:] == " mil"
+
+
+def test_a_check_carries_the_value_and_place_of_its_number():
+    answer = "Hundratals? Nej, 7,5 tusen."
+    unread, found = check_numbers(answer, "", [{"n": 7_500}], None)
+    assert (unread.number.value, unread.sources) == (None, ())
+    assert (found.number.value, found.sources) == (Decimal(7_500), (ROWS,))
+    assert answer[found.number.start:found.number.end] == found.text == "7,5 tusen"
 
 
 # --------------------------------------------------------- Swedish formats
@@ -205,7 +232,8 @@ def test_values_that_are_not_numbers_match_nothing(value):
 
 
 def test_column_names_in_the_rows_do_not_count():
-    assert check_numbers("37", "", [{"top37": 7}], None) == (NumberCheck("37", ()),)
+    (found,) = check_numbers("37", "", [{"top37": 7}], None)
+    assert (found.text, found.sources) == ("37", ())
 
 
 # ---------------------------------------------------------------- question

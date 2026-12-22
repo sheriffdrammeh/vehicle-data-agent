@@ -215,6 +215,13 @@ def test_worst_case_cost():
     assert worst_case_cost(ask_for(3), DEFAULT_MODEL) == pytest.approx(3 * one)
 
 
+def test_worst_case_cost_prices_each_call_on_its_own():
+    # Every call stays under Haiku's 100,000-token limit, so all pay its short
+    # prices, which are 1/20 of Sonnet's. Summed into one request, they would not.
+    sonnet = worst_case_cost(ask_for(1), "claude-sonnet-5-5")
+    assert worst_case_cost(ask_for(1), "claude-haiku-5-5") == pytest.approx(sonnet / 20)
+
+
 # ------------------------------------------------------------------ files
 
 def write_eval_dir(path: Path) -> Path:

@@ -137,14 +137,19 @@ def worst_case_cost(questions: list[Question], model: str) -> float:
     """If every question used all its attempts and tokens, and was rerun once."""
     fixed = build_system_prompt() + json.dumps([TOOL, DECLINE_TOOL])
     calls = MAX_ATTEMPTS + 1
-    # Every call sends the prompt again, with all earlier responses and errors.
-    history = sum(range(calls)) * (MAX_TOKENS + ERROR_TOKENS) + MAX_RESULT_CHARS // CHARS_PER_TOKEN
     total = 0.0
     for question in questions:
         prompt = (len(fixed) + len(question.text)) // CHARS_PER_TOKEN
-        total += 2 * cost_usd(
-            model, input_tokens=calls * prompt + history, output_tokens=calls * MAX_TOKENS
-        )
+        # Priced call by call, because prices can depend on each call's prompt length.
+        for call in range(calls):
+            # Every call sends the prompt again, with all earlier responses and errors;
+            # the last one also carries the largest result.
+            history = call * (MAX_TOKENS + ERROR_TOKENS)
+            if call == calls - 1:
+                history += MAX_RESULT_CHARS // CHARS_PER_TOKEN
+            total += 2 * cost_usd(
+                model, input_tokens=prompt + history, output_tokens=MAX_TOKENS
+            )
     return total
 
 

@@ -1,7 +1,7 @@
 [project]
 name = "vehicle-data-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "A data agent with guardrails that answers questions in Swedish about used-vehicle listings in BigQuery."
 authors = [
     { name = "Sheriff Drammeh", email = "163467625+sheriffdrammeh@users.noreply.github.com" }
 ]
@@ -15,9 +15,6 @@ dependencies = [
     # validator depends on how this library parses. Rerun its tests when upgrading.
     "sqlglot>=30.41.0,<30.42",
 ]
-
-[project.scripts]
-vehicle-data-agent = "vehicle_data_agent:main"
 
 [build-system]
 requires = ["uv_build>=0.13.17,<0.14.0"]
